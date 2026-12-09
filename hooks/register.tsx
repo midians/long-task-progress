@@ -315,10 +315,21 @@ export const register: Register = (on, options) => {
     if (e.props.hasSurvey) return row
     besideModelSelector = true
     const { Box, Button } = $.ui.resolve(e) as any
+    // Where this mod runs above model-selector, `row` holds its button: put ours to its
+    // right. Where it runs beneath, model-selector stacks whatever we answer above its own
+    // button, so ours gets its own line with a row of space under it (no overlap).
+    const holdsIt = (next as any).trace?.some((t: any) => t.plugin === 'model-selector')
+    if (holdsIt)
+      return (
+        <Box flexDirection="row" gap={1} alignItems="flex-end">
+          {row}
+          {openButton($, Button)}
+        </Box>
+      )
     return (
-      <Box flexDirection="row" gap={2} alignItems="flex-end">
+      <Box flexDirection="column">
         {row}
-        {openButton($, Button)}
+        <Box flexDirection="row" marginBottom={1}>{openButton($, Button)}</Box>
       </Box>
     )
   }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)

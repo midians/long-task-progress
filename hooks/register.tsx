@@ -4,6 +4,8 @@ import type { Register } from 'claude-code'
 const PANE = 'long-task-progress'
 const THRESHOLD_MIN = 30
 const STALE_MS = 6 * 3600_000
+// A finished subagent's bar removes itself this long after it turns green.
+const SUB_FADE_MS = 10 * 60_000
 const tick = atom({ plugin: 'long-task-progress', key: 'tick' } as const, 0, {
   shape: 'tick-1',
 })
@@ -19,6 +21,8 @@ type Task = {
   startedAt: number
   expectedMin?: number
   auto?: boolean
+  // A subagent's bar: drawn under its session's running bars when it has any.
+  sub?: boolean
   done?: number
   total?: number
   unit?: string
@@ -43,7 +47,7 @@ type Input = {
   count_lines?: boolean
   is_finished?: boolean
 }
-type Bg = { id: string; type: string; status: string; description: string }
+type Bg = { id: string; type: string; status: string; description: string; agent_type?: string }
 
 const esc = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -85,6 +89,7 @@ function visible(all: Record<string, Task>, now: number): Task[] {
   const reporting = new Set(list.filter(t => !t.auto && !t.finishedAt).map(t => t.sid))
   return list
     .filter(t => !t.hidden)
+    .filter(t => !(t.sub && t.finishedAt && now - t.finishedAt > SUB_FADE_MS))
     .filter(t => !t.auto || (now - t.startedAt >= THRESHOLD_MIN * 60000 && !reporting.has(t.sid)))
     .sort((a, b) => a.startedAt - b.startedAt)
 }
@@ -130,7 +135,7 @@ async function sessionName($: any): Promise<string> {
 // Opens the pane in this session the first time a bar it has not shown yet appears.
 async function autoOpen($: any) {
   const now = await $.clock.now()
-  const shown = visible(await load($), now).filter(t => !t.finishedAt)
+  const shown = visible(await load($), now).filter(t => !t.finishedAt && !t.sub)
   const fresh = shown.filter(t => !opened.has(t.key))
   if (fresh.length === 0) return
   fresh.forEach(t => opened.add(t.key))
@@ -179,6 +184,33 @@ async function pollFiles($: any) {
 function openButton($: any, Button: any) {
   return <Button key="open-task-progress" label="Open Task Progress bars" dimColor onPress={() => $.ui.open({ id: PANE, title: 'Long tasks' })} />
 }
+
+// The pane's order: bars by start time; a subagent's bar goes right under the last
+// bar of its session while that session has a running bar of its own (nested),
+// otherwise it is listed like any other bar.
+function arrange(list: Task[]): { t: Task; nested: boolean }[] {
+  const own = list.filter(t => !t.sub)
+  const hasRunning = new Set(own.filter(t => !t.finishedAt).map(t => t.sid))
+  const lastOwn = new Map<string, string>()
+  for (const t of own) lastOwn.set(t.sid, t.key)
+  const nestedBy = new Map<string, Task[]>()
+  const top: Task[] = [...own]
+  for (const t of list.filter(t => t.sub)) {
+    if (hasRunning.has(t.sid)) nestedBy.set(t.sid, [...(nestedBy.get(t.sid) ?? []), t])
+    else top.push(t)
+  }
+  top.sort((a, b) => a.startedAt - b.startedAt)
+  const out: { t: Task; nested: boolean }[] = []
+  for (const t of top) {
+    out.push({ t, nested: false })
+    if (!t.sub && lastOwn.get(t.sid) === t.key) for (const s of nestedBy.get(t.sid) ?? []) out.push({ t: s, nested: true })
+  }
+  return out
+}
+
+// Subagent names: the Agent tool's short description, seen at agent.spawn and
+// taken by the next SubagentStart of the same type.
+const spawned: { type: string; description: string }[] = []
 
 export const register: Register = (on, options) => {
   on('classic.SessionStart', async ($, e, next) => {
@@ -256,7 +288,7 @@ export const register: Register = (on, options) => {
   // Background jobs, seen when each turn ends: new ones are added as auto bars,
   // ones no longer running are marked finished.
   on('classic.Stop', async ($, e, next) => {
-    const bg = (((e as any).background_tasks ?? []) as Bg[]).filter(b => b.status === 'running' || b.status === 'pending')
+    const bg = (((e as any).background_tasks ?? []) as Bg[]).filter(b => (b.status === 'running' || b.status === 'pending') && !b.agent_type)
     const sid = await $.session.id()
     const now = await $.clock.now()
     const session = await sessionName($)
@@ -276,7 +308,47 @@ export const register: Register = (on, options) => {
           else all[k] = { ...t, finishedAt: now, updatedAt: now }
         }
         if (!t.finishedAt && now - t.updatedAt > STALE_MS) delete all[k]
+        if (t.sub && t.finishedAt && now - t.finishedAt > SUB_FADE_MS) delete all[k]
       }
+    })
+    return next(e)
+  }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
+
+  // Subagents: a bar as soon as one starts; green when it stops, gone 10 min later.
+  on('agent.spawn', async ($, e, next) => {
+    const r = await next(e)
+    if (!('deny' in (r as any))) {
+      spawned.push({ type: e.subagentType, description: e.description })
+      if (spawned.length > 50) spawned.shift()
+    }
+    return r
+  }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
+
+  on('classic.SubagentStart', async ($, e, next) => {
+    const a = e as any as { agent_id: string; agent_type: string }
+    const i = spawned.findIndex(s => s.type === a.agent_type)
+    const description = i >= 0 ? spawned.splice(i, 1)[0].description : ''
+    const sid = await $.session.id()
+    const now = await $.clock.now()
+    const session = await sessionName($)
+    const key = `${sid}:agent:${a.agent_id}`
+    await edit($, all => {
+      const old = all[key]
+      all[key] = old
+        ? { ...old, finishedAt: undefined, updatedAt: now }
+        : { key, sid, name: (description || a.agent_type || 'Subagent').slice(0, 60), session, startedAt: now, sub: true, detail: `subagent · ${a.agent_type}`, updatedAt: now }
+    })
+    return next(e)
+  }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
+
+  on('classic.SubagentStop', async ($, e, next) => {
+    const a = e as any as { agent_id: string }
+    const sid = await $.session.id()
+    const now = await $.clock.now()
+    const key = `${sid}:agent:${a.agent_id}`
+    await edit($, all => {
+      const t = all[key]
+      if (t && !t.finishedAt) all[key] = { ...t, finishedAt: now, updatedAt: now }
     })
     return next(e)
   }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
@@ -373,11 +445,11 @@ export const register: Register = (on, options) => {
       return (
         <Box flexDirection="column">
           {head}
-          {list.map(t => {
+          {arrange(list).map(({ t, nested }) => {
             const p = pct(t, now)
             const eta = etaMs(t, now)
             return (
-              <Box key={t.key} flexDirection="column" marginTop={1}>
+              <Box key={t.key} flexDirection="column" marginTop={1} marginLeft={nested ? 3 : 0}>
                 <Box flexDirection="row" gap={1}>{x(t)}<Text>{t.name}  {t.finishedAt ? 'Done' : p < 0 ? '' : `${p}%`}  (session: {t.session})</Text></Box>
                 {p >= 0 && <Text dimColor>{clock(t.startedAt)} {'█'.repeat(Math.round(p / 5))}{'░'.repeat(20 - Math.round(p / 5))} {eta > 0 ? clock(eta) : ''}</Text>}
                 <Text dimColor>{fine(t)} {t.finishedAt ? `Finished ${clock(t.finishedAt)}` : eta > 0 ? left((eta - now) / 60000) : `running ${mins((now - t.startedAt) / 60000)}`}</Text>
@@ -388,7 +460,7 @@ export const register: Register = (on, options) => {
       )
 
     const W = 290, H = 56
-    const draw = (t: Task) => {
+    const draw = (t: Task, W: number) => {
       const p = pct(t, now), bx = 52, bw = W - 104
       const d = !!t.finishedAt
       const unknown = p < 0
@@ -417,10 +489,10 @@ ${d || unknown ? '' : `<rect x="${bx + fillW - 1}" y="20" width="2" height="13" 
     return (
       <Box flexDirection="column" gap={1}>
         {head}
-        {list.map(t => (
-          <Box key={t.key} flexDirection="row" gap={1} alignItems="flex-start">
+        {arrange(list).map(({ t, nested }) => (
+          <Box key={t.key} flexDirection="row" gap={1} alignItems="flex-start" marginLeft={nested ? 3 : 0}>
             {x(t)}
-            <Svg source={draw(t)} width={W} height={H} isInteractive alt={`${t.name} ${t.finishedAt ? 'done' : pct(t, now) < 0 ? 'running' : pct(t, now) + '%'} (session ${t.session})`} />
+            <Svg source={draw(t, nested ? W - 24 : W)} width={nested ? W - 24 : W} height={H} isInteractive alt={`${t.name} ${t.finishedAt ? 'done' : pct(t, now) < 0 ? 'running' : pct(t, now) + '%'} (session ${t.session})`} />
           </Box>
         ))}
       </Box>

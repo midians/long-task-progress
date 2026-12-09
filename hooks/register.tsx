@@ -137,6 +137,8 @@ async function autoOpen($: any) {
   void $.ui.open({ id: PANE, title: 'Long tasks' })
 }
 const opened = new Set<string>()
+// Set once the button has been placed on model-selector's row this session.
+let besideModelSelector = false
 
 // Reads each running bar's progress file and stores what it says: the bar
 // moves while the job runs in the background and Claude is not replying.
@@ -172,6 +174,10 @@ async function pollFiles($: any) {
       if (t && !t.finishedAt) a[k] = { ...t, done: v.done, total: v.total ?? t.total, updatedAt: now }
     }
   })
+}
+
+function openButton($: any, Button: any) {
+  return <Button key="open-task-progress" label="Open Task Progress bars" dimColor onPress={() => $.ui.open({ id: PANE, title: 'Long tasks' })} />
 }
 
 export const register: Register = (on, options) => {
@@ -298,6 +304,28 @@ export const register: Register = (on, options) => {
     })
     if (i.expected_minutes > THRESHOLD_MIN) await autoOpen($)
     return { result: 'Progress recorded.' }
+  })
+
+  // "Open Task Progress bars": a button above the prompt box that reopens the pane
+  // after it was closed. Where the model-selector mod draws its "Open Model Selector"
+  // button there, this one sits on the same row, to its right; otherwise it has a row
+  // of its own. Same look as that button: a plain dim Button with a label.
+  on('ui.render', { component: 'AbovePrompt', plugin: 'model-selector' }, async ($, e, next) => {
+    const row = await next(e)
+    if (e.props.hasSurvey) return row
+    besideModelSelector = true
+    const { Box, Button } = $.ui.resolve(e) as any
+    return (
+      <Box flexDirection="row" gap={2} alignItems="flex-end">
+        {row}
+        {openButton($, Button)}
+      </Box>
+    )
+  }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey || besideModelSelector) return next(e)
+    const { Box, Button } = $.ui.resolve(e) as any
+    return <Box flexDirection="row">{openButton($, Button)}</Box>
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {

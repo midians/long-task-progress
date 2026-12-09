@@ -20,7 +20,7 @@ You don't need to type a command.
 - **Reported tasks:** Claude gets a `report_long_task` tool and is told to use it, unasked, for any work it expects to take over 30 minutes. When Claude gives a `progress_file`, the mod reads the end of that file every 15 seconds and moves the bar from lines like `123/1485` or `1,203 of 1,485`. With `count_lines`, every non-empty line counts as one finished unit.
 - **Backup bars:** a background job that Claude did not report gets an "auto" bar after it has run for 30 minutes. That bar slides and shows "running N min" until the job ends.
 
-The pane opens by itself when a new bar appears. Type `/long-tasks` to open it again.
+The pane opens by itself when a new bar appears. If you close it, click **Open Task Progress bars** above the prompt box (next to "Open Model Selector" when that mod is installed), or type `/long-tasks`.
 
 ## Install
 

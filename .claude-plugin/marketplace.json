@@ -1,0 +1,7 @@
+{
+  "name": "long-task-progress",
+  "owner": { "name": "midians" },
+  "plugins": [
+    { "name": "long-task-progress", "source": "./", "description": "Progress bars for tasks over 30 minutes, from all sessions, in one pane" }
+  ]
+}

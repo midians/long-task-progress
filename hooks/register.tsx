@@ -1,0 +1,368 @@
+import { atom, read, update } from 'claude-code'
+import type { Register } from 'claude-code'
+
+const PANE = 'long-task-progress'
+const THRESHOLD_MIN = 30
+const STALE_MS = 6 * 3600_000
+const tick = atom({ plugin: 'long-task-progress', key: 'tick' } as const, 0, {
+  shape: 'tick-1',
+})
+
+// One bar. `auto` bars come from a session's background jobs (shell commands,
+// subagents, monitors) that nobody reported: no expected time, so they show
+// elapsed time only, and only once they have run past the threshold.
+type Task = {
+  key: string
+  sid: string
+  name: string
+  session: string
+  startedAt: number
+  expectedMin?: number
+  auto?: boolean
+  done?: number
+  total?: number
+  unit?: string
+  detail?: string
+  file?: string
+  pattern?: string
+  countLines?: boolean
+  finishedAt?: number
+  hidden?: boolean
+  updatedAt: number
+}
+type Input = {
+  task: string
+  session?: string
+  expected_minutes: number
+  done?: number
+  total?: number
+  unit?: string
+  detail?: string
+  progress_file?: string
+  progress_pattern?: string
+  count_lines?: boolean
+  is_finished?: boolean
+}
+type Bg = { id: string; type: string; status: string; description: string }
+
+const esc = (s: string) =>
+  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+const clock = (ms: number) =>
+  new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+const mins = (min: number) =>
+  min < 60 ? `${Math.round(min)} min` : `${Math.floor(min / 60)} h ${Math.round(min % 60)} min`
+const left = (min: number) => (min < 1 ? 'under 1 min left' : `${mins(min)} left`)
+const num = (n: number) => n.toLocaleString('en-US')
+
+function pct(t: Task, now: number) {
+  if (t.finishedAt) return 100
+  if (t.total && t.done !== undefined) return Math.min(99, Math.round((t.done / t.total) * 100))
+  if (!t.expectedMin) return -1
+  return Math.min(99, Math.round(((now - t.startedAt) / (t.expectedMin * 60000)) * 100))
+}
+function etaMs(t: Task, now: number) {
+  const el = now - t.startedAt
+  if (t.total && t.done && t.done > 0) return t.startedAt + Math.max(el, el / (t.done / t.total))
+  if (!t.expectedMin) return -1
+  return t.startedAt + t.expectedMin * 60000
+}
+function fine(t: Task) {
+  const bits: string[] = []
+  if (t.total && t.done !== undefined) bits.push(`${num(t.done)} of ${num(t.total)} ${t.unit ?? ''}`.trim())
+  if (t.detail) bits.push(t.detail)
+  if (t.auto && bits.length === 0) bits.push('background job')
+  return bits.join(' · ')
+}
+
+// What the pane and footer show: not hidden by its X; an auto bar only past
+// the threshold and only while its session reports no running task of its own.
+function visible(all: Record<string, Task>, now: number): Task[] {
+  const list = Object.values(all)
+  const reporting = new Set(list.filter(t => !t.auto && !t.finishedAt).map(t => t.sid))
+  return list
+    .filter(t => !t.hidden)
+    .filter(t => !t.auto || (now - t.startedAt >= THRESHOLD_MIN * 60000 && !reporting.has(t.sid)))
+    .sort((a, b) => a.startedAt - b.startedAt)
+}
+
+async function load($: any): Promise<Record<string, Task>> {
+  return ((await $.store.get('tasks')) as Record<string, Task> | undefined) ?? {}
+}
+
+// Read, change and write the shared list, retrying when another session wrote first.
+async function edit($: any, fn: (all: Record<string, Task>) => void) {
+  for (let tries = 0; tries < 5; tries++) {
+    const held = await $.store.get('tasks', { isVersioned: true })
+    const all = { ...((held.value as Record<string, Task> | undefined) ?? {}) }
+    fn(all)
+    const r = await $.store.set('tasks', all, { ifVersion: held.version })
+    if (r.isSet) break
+  }
+  await update($, tick, n => n + 1)
+}
+
+// The red X: takes the bar off the pane and nothing else. It never touches
+// the task itself; a running task keeps running, and is stopped in its session.
+async function dismiss($: any, key: string) {
+  await edit($, all => {
+    const t = all[key]
+    if (!t) return
+    if (t.finishedAt) delete all[key]
+    else all[key] = { ...t, hidden: true }
+  })
+}
+
+async function sessionName($: any): Promise<string> {
+  const sid = await $.session.id()
+  const names = ((await $.store.get('names')) as Record<string, string> | undefined) ?? {}
+  return names[sid] ?? `Session ${sid.slice(0, 8)}`
+}
+
+// Opens the pane in this session the first time a bar it has not shown yet appears.
+async function autoOpen($: any) {
+  const now = await $.clock.now()
+  const shown = visible(await load($), now).filter(t => !t.finishedAt)
+  const fresh = shown.filter(t => !opened.has(t.key))
+  if (fresh.length === 0) return
+  fresh.forEach(t => opened.add(t.key))
+  void $.ui.open({ id: PANE, title: 'Long tasks' })
+}
+const opened = new Set<string>()
+
+// Reads each running bar's progress file and stores what it says: the bar
+// moves while the job runs in the background and Claude is not replying.
+const DEFAULT_PATTERN = String.raw`(\d[\d,]*)\s*(?:/|of)\s*(\d[\d,]*)`
+const toNum = (s?: string) => (s ? Number(s.replace(/,/g, '')) : undefined)
+async function pollFiles($: any) {
+  const all = await load($)
+  const found: Record<string, { done: number; total?: number }> = {}
+  for (const t of Object.values(all)) {
+    if (!t.file || t.finishedAt) continue
+    try {
+      const { size } = await $.fs.stat(t.file)
+      let done: number | undefined, total: number | undefined
+      if (t.countLines) {
+        const text = size > 4_000_000 ? '' : await $.fs.read(t.file)
+        done = text.split(/\r?\n/).filter((l: string) => l.trim()).length
+      } else {
+        const offset = Math.max(0, size - 65536)
+        const tail = await $.fs.read(t.file, { offset, length: size - offset })
+        const re = new RegExp(t.pattern || DEFAULT_PATTERN, 'gi')
+        let m: RegExpExecArray | null, last: RegExpExecArray | null = null
+        while ((m = re.exec(tail))) { last = m; if (m[0] === '') re.lastIndex++ }
+        if (last) { done = toNum(last[1]); total = toNum(last[2]) }
+      }
+      if (done !== undefined && (done !== t.done || (total && total !== t.total))) found[t.key] = { done, total }
+    } catch {}
+  }
+  if (Object.keys(found).length === 0) return
+  const now = await $.clock.now()
+  await edit($, a => {
+    for (const [k, v] of Object.entries(found)) {
+      const t = a[k]
+      if (t && !t.finishedAt) a[k] = { ...t, done: v.done, total: v.total ?? t.total, updatedAt: now }
+    }
+  })
+}
+
+export const register: Register = (on, options) => {
+  on('classic.SessionStart', async ($, e, next) => {
+    const title = (e as any).session_title as string | undefined
+    if (title) {
+      const sid = await $.session.id()
+      const names = ((await $.store.get('names')) as Record<string, string> | undefined) ?? {}
+      if (names[sid] !== title) await $.store.set('names', { ...names, [sid]: title })
+    }
+    return next(e)
+  }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
+
+  on('session.start', async ($, e, next) => {
+    await $.tool.register({
+      name: 'report_long_task',
+      title: 'Report long task',
+      isDeferred: false,
+      description:
+        `Report progress of a job expected to take longer than ${THRESHOLD_MIN} minutes (scans, renders, tests, batch processing, helpers, long loops). ` +
+        'Call it yourself, unasked: once when the job starts, again when real progress changes (at most every few minutes), and with is_finished true at the end. ' +
+        'Skip jobs under 30 minutes. Pass done/total/unit when something is countable (files, frames, checks, GB); otherwise omit them and the bar runs on elapsed time against expected_minutes.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          task: { type: 'string', description: 'Short task name, used as the identity (keep it the same across calls)' },
+          session: { type: 'string', description: "This session's title, if you know it" },
+          expected_minutes: { type: 'number', description: 'Expected total duration in minutes' },
+          done: { type: 'number', description: 'Units finished so far' },
+          total: { type: 'number', description: 'Total units' },
+          unit: { type: 'string', description: 'Unit word, e.g. files, frames, checks, GB' },
+          detail: { type: 'string', description: 'Extra fine print, e.g. "2.1 of 4.8 GB"' },
+          progress_file: { type: 'string', description: 'Absolute path of a log or progress file the job keeps writing to. The bar reads it every 15 s and moves by itself, so give this for any background job. Make the job print lines like "123/1485" or "123 of 1485".' },
+          progress_pattern: { type: 'string', description: 'Optional regex for progress_file; its last match gives done (group 1) and total (group 2, optional). Default matches "123/1485" or "123 of 1485".' },
+          count_lines: { type: 'boolean', description: 'Instead of a pattern: each non-empty line of progress_file is one finished unit (e.g. a results CSV). Give total too.' },
+          is_finished: { type: 'boolean', description: 'True when the task is complete' },
+        },
+        required: ['task', 'expected_minutes'],
+      },
+    })
+    await $.command.register({ name: 'long-tasks', description: 'Open the Long tasks pane (progress bars from all sessions)' })
+    // Every 5 s: redraw, and open the pane for a bar this session has not shown yet
+    // (a task reported here or in any other session, or an auto bar crossing 30 min).
+    $.clock.every(5000, async () => {
+      await update($, tick, n => n + 1)
+      await autoOpen($)
+    })
+    $.clock.every(15000, () => pollFiles($))
+    return next(e)
+  })
+
+  // Tells Claude, in every session, to report long jobs by itself.
+  on('prompt.compose', async ($, e, next) => {
+    const r = await next(e)
+    return {
+      sections: [
+        ...r.sections,
+        {
+          id: 'long-task-progress:rule',
+          scope: 'session',
+          text:
+            `Whenever you start work you expect to take longer than ${THRESHOLD_MIN} minutes (a scan, render, test run, batch job, background helper or long loop), ` +
+            'call the report_long_task tool yourself, without being asked: at the start with expected_minutes, done/total/unit when the work is countable, and progress_file when the job runs in the background ' +
+            '(have the job print "done/total" lines to its log, so the bar moves by itself while you are idle); report again as progress changes, ' +
+            'and with is_finished true when it ends. The person watches these as progress bars.',
+        },
+      ],
+    }
+  })
+
+  on('command.run', { command: 'long-tasks' }, async $ => {
+    await $.ui.open({ id: PANE, title: 'Long tasks' })
+    return { text: 'Long tasks pane opened.' }
+  })
+
+  // Background jobs, seen when each turn ends: new ones are added as auto bars,
+  // ones no longer running are marked finished.
+  on('classic.Stop', async ($, e, next) => {
+    const bg = (((e as any).background_tasks ?? []) as Bg[]).filter(b => b.status === 'running' || b.status === 'pending')
+    const sid = await $.session.id()
+    const now = await $.clock.now()
+    const session = await sessionName($)
+    await edit($, all => {
+      const live = new Set(bg.map(b => `${sid}:bg:${b.id}`))
+      for (const b of bg) {
+        const key = `${sid}:bg:${b.id}`
+        const old = all[key]
+        all[key] = old
+          ? { ...old, updatedAt: now, session }
+          : { key, sid, name: b.description.split('\n')[0].slice(0, 60) || b.type, session, startedAt: now, auto: true, updatedAt: now }
+      }
+      for (const [k, t] of Object.entries(all)) {
+        if (t.auto && t.sid === sid && !t.finishedAt && !live.has(k)) {
+          // Ended before it ever showed: drop it; otherwise it turns green.
+          if (now - t.startedAt < THRESHOLD_MIN * 60000) delete all[k]
+          else all[k] = { ...t, finishedAt: now, updatedAt: now }
+        }
+        if (!t.finishedAt && now - t.updatedAt > STALE_MS) delete all[k]
+      }
+    })
+    return next(e)
+  }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
+
+  on('tool.call', { tool: 'mcp__long-task-progress__report_long_task' }, async ($, e) => {
+    const i = e as unknown as Input
+    const now = await $.clock.now()
+    const sid = await $.session.id()
+    const key = `${sid}:${i.task}`
+    const session = i.session || (await sessionName($))
+    await edit($, all => {
+      const old = all[key]
+      all[key] = {
+        key, sid, name: i.task, session, updatedAt: now,
+        startedAt: old?.startedAt ?? now,
+        expectedMin: i.expected_minutes,
+        done: i.done ?? old?.done, total: i.total ?? old?.total,
+        unit: i.unit ?? old?.unit, detail: i.detail ?? old?.detail,
+        hidden: old?.hidden,
+        file: i.progress_file ?? old?.file,
+        pattern: i.progress_pattern ?? old?.pattern,
+        countLines: i.count_lines ?? old?.countLines,
+        finishedAt: i.is_finished ? now : undefined,
+      }
+    })
+    if (i.expected_minutes > THRESHOLD_MIN) await autoOpen($)
+    return { result: 'Progress recorded.' }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text, Svg, Button } = $.ui.resolve(e) as any
+    await read($, tick)
+    const now = await $.clock.now()
+    const list = visible(await load($), now)
+    if (list.length === 0)
+      return <Box flexDirection="column"><Text dimColor>No long tasks. Nothing to show.</Text></Box>
+
+    const running = list.filter(t => !t.finishedAt).length
+    const head = <Text dimColor>{running} running · {list.length - running} done · now {clock(now)}</Text>
+    // Every bar has the X. It removes the bar from view only; the task is not stopped.
+    const x = (t: Task) => (
+      <Button key={`rm:${t.key}`} plain label={`Remove ${t.name} from view (does not stop it)`} onPress={() => dismiss($, t.key)}>
+        <Text color="red">✕</Text>
+      </Button>
+    )
+
+    if (!Svg)
+      return (
+        <Box flexDirection="column">
+          {head}
+          {list.map(t => {
+            const p = pct(t, now)
+            const eta = etaMs(t, now)
+            return (
+              <Box key={t.key} flexDirection="column" marginTop={1}>
+                <Box flexDirection="row" gap={1}>{x(t)}<Text>{t.name}  {t.finishedAt ? 'Done' : p < 0 ? '' : `${p}%`}  (session: {t.session})</Text></Box>
+                {p >= 0 && <Text dimColor>{clock(t.startedAt)} {'█'.repeat(Math.round(p / 5))}{'░'.repeat(20 - Math.round(p / 5))} {eta > 0 ? clock(eta) : ''}</Text>}
+                <Text dimColor>{fine(t)} {t.finishedAt ? `Finished ${clock(t.finishedAt)}` : eta > 0 ? left((eta - now) / 60000) : `running ${mins((now - t.startedAt) / 60000)}`}</Text>
+              </Box>
+            )
+          })}
+        </Box>
+      )
+
+    const W = 290, H = 56
+    const draw = (t: Task) => {
+      const p = pct(t, now), bx = 52, bw = W - 104
+      const d = !!t.finishedAt
+      const unknown = p < 0
+      const fillW = unknown ? 0 : (bw * p) / 100
+      const eta = d ? t.finishedAt! : etaMs(t, now)
+      const lt = d ? `Finished ${clock(eta)}` : unknown ? `running ${mins((now - t.startedAt) / 60000)}` : left((eta - now) / 60000)
+      const col = d ? '#22a06b' : '#3b82f6'
+      const ltc = d ? '#22a06b' : '#7d7d78'
+      const right = d ? 'Done' : unknown ? '' : p + '%'
+      // No expected time: a segment sliding along the track instead of a fill.
+      const slide = unknown && !d
+        ? `<rect x="${bx}" y="24" width="${bw * 0.25}" height="5" rx="2.5" fill="${col}"><animate attributeName="x" values="${bx};${bx + bw * 0.75};${bx}" dur="2.4s" repeatCount="indefinite"/></rect>`
+        : ''
+      return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><g><title>Session: ${esc(t.session)}</title>
+<rect x="0" y="0" width="${W}" height="${H}" fill="transparent"/>
+<text x="0" y="14" font-size="13" fill="#9a9a94" font-family="sans-serif">${esc(t.name)}</text>
+<text x="${W}" y="14" font-size="13" fill="${d ? '#22a06b' : '#9a9a94'}" font-family="sans-serif" text-anchor="end">${right}</text>
+<text x="0" y="33" font-size="11" fill="#7d7d78" font-family="sans-serif">${clock(t.startedAt)}</text>
+<rect x="${bx}" y="24" width="${bw}" height="5" rx="2.5" fill="#88888844"/>
+${unknown && !d ? slide : `<rect x="${bx}" y="24" width="${d ? bw : fillW}" height="5" rx="2.5" fill="${col}"/>`}
+${d || unknown ? '' : `<rect x="${bx + fillW - 1}" y="20" width="2" height="13" rx="1" fill="#c8c8c2"/>`}
+<text x="${W}" y="33" font-size="11" fill="#7d7d78" font-family="sans-serif" text-anchor="end">${eta > 0 ? clock(eta) : ''}</text>
+<text x="0" y="50" font-size="11" fill="#7d7d78" font-family="sans-serif">${esc(fine(t))}</text>
+<text x="${W}" y="50" font-size="11" fill="${ltc}" font-family="sans-serif" text-anchor="end">${lt}</text></g></svg>`
+    }
+    return (
+      <Box flexDirection="column" gap={1}>
+        {head}
+        {list.map(t => (
+          <Box key={t.key} flexDirection="row" gap={1} alignItems="flex-start">
+            {x(t)}
+            <Svg source={draw(t)} width={W} height={H} isInteractive alt={`${t.name} ${t.finishedAt ? 'done' : pct(t, now) < 0 ? 'running' : pct(t, now) + '%'} (session ${t.session})`} />
+          </Box>
+        ))}
+      </Box>
+    )
+  })
+}

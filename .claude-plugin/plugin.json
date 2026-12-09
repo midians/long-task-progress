@@ -1,0 +1,1 @@
+{ "name": "long-task-progress", "version": "0.2.0", "description": "A side pane of progress bars for tasks expected to run over 30 minutes, across all sessions", "author": { "name": "midians" }, "types": "./types/index.d.ts" }

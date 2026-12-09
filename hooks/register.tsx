@@ -47,8 +47,12 @@ type Bg = { id: string; type: string; status: string; description: string }
 
 const esc = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-const clock = (ms: number) =>
-  new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+// 12-hour ("4:40 PM") or 24-hour ("16:40") times; the choice is kept in $.store
+// as 'clock24', so it is the same in every session and survives restarts.
+const clockAs = (ms: number, h24: boolean) =>
+  new Date(ms).toLocaleTimeString([], h24
+    ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }
+    : { hour: 'numeric', minute: '2-digit', hour12: true })
 const mins = (min: number) =>
   min < 60 ? `${Math.round(min)} min` : `${Math.floor(min / 60)} h ${Math.round(min % 60)} min`
 const left = (min: number) => (min < 1 ? 'under 1 min left' : `${mins(min)} left`)
@@ -110,6 +114,11 @@ async function dismiss($: any, key: string) {
     if (t.finishedAt) delete all[key]
     else all[key] = { ...t, hidden: true }
   })
+}
+
+async function setClock24($: any, h24: boolean) {
+  await $.store.set('clock24', h24)
+  await update($, tick, n => n + 1)
 }
 
 async function sessionName($: any): Promise<string> {
@@ -296,11 +305,24 @@ export const register: Register = (on, options) => {
     await read($, tick)
     const now = await $.clock.now()
     const list = visible(await load($), now)
+    const h24 = ((await $.store.get('clock24')) as boolean | undefined) === true
+    const clock = (ms: number) => clockAs(ms, h24)
+    // The 12h / 24h switch: the bold one is in use; a press flips it for every session.
+    const fmt = (
+      <Button key="clock-format" plain label={h24 ? 'Show times in 12-hour format' : 'Show times in 24-hour format'} onPress={() => setClock24($, !h24)}>
+        <Text bold={!h24} dimColor={h24}>12h</Text><Text dimColor>/</Text><Text bold={h24} dimColor={!h24}>24h</Text>
+      </Button>
+    )
     if (list.length === 0)
-      return <Box flexDirection="column"><Text dimColor>No long tasks. Nothing to show.</Text></Box>
+      return <Box flexDirection="column" gap={1}><Text dimColor>No long tasks. Nothing to show.</Text>{fmt}</Box>
 
     const running = list.filter(t => !t.finishedAt).length
-    const head = <Text dimColor>{running} running · {list.length - running} done · now {clock(now)}</Text>
+    const head = (
+      <Box flexDirection="row" gap={2}>
+        <Text dimColor>{running} running · {list.length - running} done · now {clock(now)}</Text>
+        {fmt}
+      </Box>
+    )
     // Every bar has the X. It removes the bar from view only; the task is not stopped.
     const x = (t: Task) => (
       <Button key={`rm:${t.key}`} plain label={`Remove ${t.name} from view (does not stop it)`} onPress={() => dismiss($, t.key)}>

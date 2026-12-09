@@ -9,6 +9,8 @@ Each bar shows:
 - fine print under the bar with measurable progress (files, frames, GB) and the time left
 - the session that owns it, when you hover the bar
 
+Times show in 12-hour format (4:05 PM) by default. Click **12h/24h** at the top of the pane to switch to 24-hour format (16:05); the choice applies to every session and is remembered.
+
 Finished bars turn green and stay until you remove them. The small red ✕ left of a task name removes its bar from view. It never stops, pauses or cancels the task.
 
 ## How bars appear

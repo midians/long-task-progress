@@ -6,6 +6,13 @@ const THRESHOLD_MIN = 30
 const STALE_MS = 6 * 3600_000
 // A finished subagent's bar removes itself this long after it turns green.
 const SUB_FADE_MS = 10 * 60_000
+// How often a session looks at its subagents, how often it writes a sign of life
+// (`updatedAt`) on their bars, and how many looks without one, about 3 minutes, mean
+// that the session that owned a bar is gone. Looks are counted, not clock time: a
+// computer that slept makes every sign old at once, and no look happens asleep.
+const LOOK_MS = 15_000
+const BEAT_MS = 45_000
+const DEAD_LOOKS = 12
 const tick = atom({ plugin: 'long-task-progress', key: 'tick' } as const, 0, {
   shape: 'tick-1',
 })
@@ -23,6 +30,9 @@ type Task = {
   auto?: boolean
   // A subagent's bar: drawn under its session's running bars when it has any.
   sub?: boolean
+  // Set on a subagent's bar whose session gives signs of life (0.5.1 and later);
+  // only such a bar is judged by their absence.
+  beat?: boolean
   done?: number
   total?: number
   unit?: string
@@ -102,10 +112,12 @@ async function load($: any): Promise<Record<string, Task>> {
 async function edit($: any, fn: (all: Record<string, Task>) => void) {
   for (let tries = 0; tries < 5; tries++) {
     const held = await $.store.get('tasks', { isVersioned: true })
-    const all = { ...((held.value as Record<string, Task> | undefined) ?? {}) }
+    // An older Claude Code has no versions: it answers the bare list and writes at once.
+    const isVersioned = typeof held?.version === 'number'
+    const all = { ...(((isVersioned ? held.value : held) as Record<string, Task> | undefined) ?? {}) }
     fn(all)
-    const r = await $.store.set('tasks', all, { ifVersion: held.version })
-    if (r.isSet) break
+    const r = isVersioned ? await $.store.set('tasks', all, { ifVersion: held.version }) : await $.store.set('tasks', all)
+    if (!r || r.isSet) break
   }
   await update($, tick, n => n + 1)
 }
@@ -177,6 +189,51 @@ async function pollFiles($: any) {
     for (const [k, v] of Object.entries(found)) {
       const t = a[k]
       if (t && !t.finishedAt) a[k] = { ...t, done: v.done, total: v.total ?? t.total, updatedAt: now }
+    }
+  })
+}
+
+// Takes down the bars of subagents that are no longer running. An interrupt, a crash
+// or a restart ends a subagent without a SubagentStop, and its bar would say
+// "running" for hours. A session judges its own subagents by the engine's list, and
+// those of another session by whether that session still gives signs of life.
+const ENDED = ['completed', 'failed', 'killed']
+const looks = new Map<string, { updatedAt: number; n: number }>()
+async function checkSubagents($: any) {
+  const bars = Object.values(await load($)).filter(t => t.sub && !t.finishedAt)
+  for (const k of looks.keys()) if (!bars.some(t => t.key === k)) looks.delete(k)
+  if (bars.length === 0) return
+  const sid = await $.session.id()
+  const now = await $.clock.now()
+  // Unreadable list: nothing is known about this session's own, so none is dropped.
+  let agents: { id: string; status: string }[] | undefined
+  try { agents = await $.agent.list() } catch {}
+  const status = new Map((agents ?? []).map(a => [a.id, a.status] as const))
+  const fates = new Map<string, { seen: number; to: 'alive' | 'done' | 'gone' }>()
+  for (const t of bars) {
+    const at = status.get(t.key.slice(t.key.indexOf(':agent:') + 7))
+    if (at !== undefined && !ENDED.includes(at)) {
+      if (now - t.updatedAt >= BEAT_MS) fates.set(t.key, { seen: t.updatedAt, to: 'alive' })
+    } else if (at !== undefined) {
+      fates.set(t.key, { seen: t.updatedAt, to: at === 'completed' ? 'done' : 'gone' })
+    } else if (t.sid === sid) {
+      // One that only just started may not be on the list yet.
+      if (agents && now - t.updatedAt >= LOOK_MS) fates.set(t.key, { seen: t.updatedAt, to: 'gone' })
+    } else if (t.beat) {
+      const last = looks.get(t.key)
+      const n = last && last.updatedAt === t.updatedAt ? last.n + 1 : 0
+      looks.set(t.key, { updatedAt: t.updatedAt, n })
+      if (n >= DEAD_LOOKS) fates.set(t.key, { seen: t.updatedAt, to: 'gone' })
+    }
+  }
+  if (fates.size === 0) return
+  await edit($, all => {
+    for (const [k, { seen, to }] of fates) {
+      const t = all[k]
+      // Written since it was read: it restarted, or its session spoke up.
+      if (!t || t.finishedAt || t.updatedAt !== seen) continue
+      if (to === 'gone') delete all[k]
+      else all[k] = to === 'done' ? { ...t, finishedAt: now, updatedAt: now } : { ...t, beat: true, updatedAt: now }
     }
   })
 }
@@ -258,6 +315,7 @@ export const register: Register = (on, options) => {
       await autoOpen($)
     })
     $.clock.every(15000, () => pollFiles($))
+    $.clock.every(LOOK_MS, () => checkSubagents($))
     return next(e)
   })
 
@@ -299,7 +357,7 @@ export const register: Register = (on, options) => {
         const old = all[key]
         all[key] = old
           ? { ...old, updatedAt: now, session }
-          : { key, sid, name: b.description.split('\n')[0].slice(0, 60) || b.type, session, startedAt: now, auto: true, updatedAt: now }
+          : { key, sid, name: b.description.split('\n')[0]!.slice(0, 60) || b.type, session, startedAt: now, auto: true, updatedAt: now }
       }
       for (const [k, t] of Object.entries(all)) {
         if (t.auto && t.sid === sid && !t.finishedAt && !live.has(k)) {
@@ -314,7 +372,8 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
 
-  // Subagents: a bar as soon as one starts; green when it stops, gone 10 min later.
+  // Subagents: a bar as soon as one starts; green when it finishes, gone 10 min later.
+  // One that was interrupted or failed loses its bar at once: it is not "Done".
   on('agent.spawn', async ($, e, next) => {
     const r = await next(e)
     if (!('deny' in (r as any))) {
@@ -327,7 +386,7 @@ export const register: Register = (on, options) => {
   on('classic.SubagentStart', async ($, e, next) => {
     const a = e as any as { agent_id: string; agent_type: string }
     const i = spawned.findIndex(s => s.type === a.agent_type)
-    const description = i >= 0 ? spawned.splice(i, 1)[0].description : ''
+    const description = i >= 0 ? spawned.splice(i, 1)[0]!.description : ''
     const sid = await $.session.id()
     const now = await $.clock.now()
     const session = await sessionName($)
@@ -335,8 +394,8 @@ export const register: Register = (on, options) => {
     await edit($, all => {
       const old = all[key]
       all[key] = old
-        ? { ...old, finishedAt: undefined, updatedAt: now }
-        : { key, sid, name: (description || a.agent_type || 'Subagent').slice(0, 60), session, startedAt: now, sub: true, detail: `subagent · ${a.agent_type}`, updatedAt: now }
+        ? { ...old, beat: true, finishedAt: undefined, updatedAt: now }
+        : { key, sid, name: (description || a.agent_type || 'Subagent').slice(0, 60), session, startedAt: now, sub: true, beat: true, detail: `subagent · ${a.agent_type}`, updatedAt: now }
     })
     return next(e)
   }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
@@ -350,6 +409,23 @@ export const register: Register = (on, options) => {
       const t = all[key]
       if (t && !t.finishedAt) all[key] = { ...t, finishedAt: now, updatedAt: now }
     })
+    return next(e)
+  }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
+
+  // Every end of a subagent's run, an interrupt included, which SubagentStop does not tell.
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) return next(e)
+    const key = `${await $.session.id()}:agent:${e.agentId}`
+    const now = await $.clock.now()
+    const isCut = e.reason === 'aborted' || e.reason === 'error'
+    const held = (await load($))[key]
+    if (held && (isCut || !held.finishedAt))
+      await edit($, all => {
+        const t = all[key]
+        if (!t) return
+        if (isCut) delete all[key]
+        else if (!t.finishedAt) all[key] = { ...t, finishedAt: now, updatedAt: now }
+      })
     return next(e)
   }).catch(($, e, next) => (next.called ? undefined : next(e)) as any)
 
